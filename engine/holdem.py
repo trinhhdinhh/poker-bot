@@ -78,6 +78,7 @@ class HoldemHand:
         self.folded = [False] * n_players
         self.events: list[dict] = []          # every action, like bot.adapter.HandHistory.events
         self.minimum_raise = big_blind        # server's `minimum_raise`: smallest legal raise INCREMENT
+        self.runout_from: Optional[int] = None  # board size when betting ended with 2+ players (eval's all-in EV)
 
         # Creating the state posts the blinds (automated); then PokerKit waits for hole cards.
         self.state = NoLimitTexasHoldem.create_state(
@@ -130,6 +131,8 @@ class HoldemHand:
         # skip). After an all-in that can happen before the river, so deal the rest of the board
         # ourselves, in the same burn-then-deal order. PokerKit doesn't need these cards.
         if self.state.showdown_index is not None:
+            if self.runout_from is None:
+                self.runout_from = len(self.board)
             while len(self.board) < 5:
                 self.deck.pop()  # burn
                 self._deal_street()

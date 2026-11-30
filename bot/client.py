@@ -1,6 +1,7 @@
 """Live server client: WebSocket loop. Join, read state messages, act only on our turn.
 
-Run: python -m bot.client <player_id> [--url ws://host:8000/ws] [--name NAME] [--hands N]
+Run: python -m bot.client <player_id> [--url ws://host:8000/ws] [--name NAME] [--hands N] [--policy tag]
+                         [--model results/checkpoints/best.pt]
 
 Based on the server's scripts/student_bot.py: dedupe repeated broadcasts, track `pending`,
 build betting history across states, reset on new hand_number. Every decision < 2s;
@@ -123,7 +124,7 @@ class BotSession:
     async def _decide(self, obs: Observation) -> dict:
         try:
             kind, target = await asyncio.wait_for(
-                asyncio.to_thread(self.policy.act, obs, self.history), self.decision_timeout)
+                asyncio.to_thread(self.policy.act, obs, list(self.history.events)), self.decision_timeout)
             return to_server_action(obs, kind, target)
         except Exception as exc:  # includes TimeoutError
             self.stats.fallbacks += 1
@@ -213,6 +214,7 @@ class BotClient:
 
 
 def main(argv: Optional[list[str]] = None) -> None:
+    from agents.rules import AGENT_NAMES, make_agent  # agents/ imports bot/, so import here
     parser = argparse.ArgumentParser(description="Bayou Poker bot client")
     parser.add_argument("player_id")
     parser.add_argument("--url", default=DEFAULT_URL)
@@ -220,11 +222,21 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--hands", type=int, default=None, help="stop after N completed hands")
     parser.add_argument("--stay", action="store_true", help="keep running after the match completes")
     parser.add_argument("--no-reconnect", action="store_true")
+    parser.add_argument("--policy", default="tag", choices=AGENT_NAMES,
+                        help="rule-based bot to play with (default: tag; the DMC model will be added here)")
+    parser.add_argument("--model", default=None,
+                        help="trained DMC checkpoint (.pt); --policy then becomes its fallback")
     parser.add_argument("-v", "--verbose", action="store_true", help="log raw messages")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
-    client = BotClient(args.player_id, args.url, args.name, stop_after_hands=args.hands,
+    policy = make_agent(args.policy)
+    if args.model:
+        from bot.policy import ModelPolicy
+        policy = ModelPolicy(args.model, fallback=policy)
+        log.info("Loaded model %s (%s); fallback: %s", args.model, policy.meta, args.policy)
+    client = BotClient(args.player_id, args.url, args.name, policy=policy,
+                       stop_after_hands=args.hands,
                        stay_after_match=args.stay, reconnect=not args.no_reconnect)
     try:
         stats = asyncio.run(client.run())

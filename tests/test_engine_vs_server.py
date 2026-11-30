@@ -7,12 +7,14 @@ Skipped when ./ai-poker-server isn't cloned. For a longer run of the random-hand
 import os
 import random
 
+import numpy as np
 import pytest
 
 from bot.action_map import legal_actions as bot_legal_actions
 from bot.adapter import HandHistory, parse_state
 from engine.bench import random_move
 from engine.holdem import HoldemHand
+from features.encoding import encode_state
 from tests.server_ref import load_server_engine, requires_server, server_hand
 
 pytestmark = requires_server
@@ -97,6 +99,9 @@ def test_observations_and_history_match_what_the_live_bot_sees(server):
                 histories[seat].update(payload)
                 assert ours.observation(seat) == parse_state(payload, f"p{seat}")
                 assert histories[seat].events == ours.events
+                # The network's input: identical whether it was trained offline or is playing live.
+                assert np.array_equal(encode_state(ours.observation(seat), ours.events),
+                                      encode_state(parse_state(payload, f"p{seat}"), histories[seat].events))
             assert ours.legal_actions() == bot_legal_actions(ours.observation(ours.current_seat))
             action, amount = random_move(ours, rng)
             event = ours.act(action, amount)

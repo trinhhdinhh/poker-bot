@@ -1,6 +1,6 @@
 """Server JSON -> observation (hole cards, board, pot, to_call, position, street, stacks).
 
-Pure parsing, no I/O. Later this module will call features/ to produce the same
+Pure parsing, no I/O. `encode_state` calls features/ to produce the same
 state vector the trainer uses (see `encode_state`). Never duplicate feature logic here.
 """
 from __future__ import annotations
@@ -165,5 +165,6 @@ class HandHistory:
 
 
 def encode_state(obs: Observation, history: HandHistory):
-    """Q-network input features, shared with training. Implemented in features/encoding.py."""
-    raise NotImplementedError("State encoding not implemented yet")
+    """Q-network input features, shared with training: just calls features/encoding.py."""
+    from features.encoding import encode_state as _encode  # lazy: features/ imports this module
+    return _encode(obs, history.events)
