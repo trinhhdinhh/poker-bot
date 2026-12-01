@@ -1,0 +1,56 @@
+{
+ "stats": {
+  "gerald-lv3": {
+   "hands": 115.0,
+   "vpip": 52.0,
+   "pfr": 37.0,
+   "raises": 69.0,
+   "calls": 20.0,
+   "checks": 46.0,
+   "folds": 44.0,
+   "faced_bet": 100.0,
+   "folded_to_bet": 44.0,
+   "raise_pot_sum": 85.65711606333126,
+   "shoves": 0.0
+  },
+  "csc4444-pokerbot 2": {
+   "hands": 110.0,
+   "vpip": 84.0,
+   "pfr": 10.0,
+   "raises": 51.0,
+   "calls": 83.0,
+   "checks": 106.0,
+   "folds": 27.0,
+   "faced_bet": 124.0,
+   "folded_to_bet": 27.0,
+   "raise_pot_sum": 1227.6304222067618,
+   "shoves": 43.0
+  },
+  "csc4444-pokerbot": {
+   "hands": 134.0,
+   "vpip": 94.0,
+   "pfr": 10.0,
+   "raises": 65.0,
+   "calls": 95.0,
+   "checks": 124.0,
+   "folds": 39.0,
+   "faced_bet": 149.0,
+   "folded_to_bet": 39.0,
+   "raise_pot_sum": 483.852193151707,
+   "shoves": 9.0
+  },
+  "csc4444-pokerbot 4": {
+   "hands": 177.0,
+   "vpip": 53.0,
+   "pfr": 43.0,
+   "raises": 71.0,
+   "calls": 21.0,
+   "checks": 112.0,
+   "folds": 83.0,
+   "faced_bet": 146.0,
+   "folded_to_bet": 82.0,
+   "raise_pot_sum": 87.2052271592745,
+   "shoves": 0.0
+  }
+ }
+}
