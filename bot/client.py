@@ -58,6 +58,15 @@ class BotSession:
         self._tried: list[dict] = []            # messages sent for that turn
         self._last_sig: Optional[tuple] = None
 
+    @property
+    def eliminated(self) -> bool:
+        """Chips carry over between hands; at 0 chips between hands we are out of the match (no rebuys)."""
+        obs = self.obs
+        if obs is None or obs.phase not in ("WAITING", "SHOWDOWN"):
+            return False
+        me = next((p for p in obs.players if p.id == self.player_id), None)
+        return me is not None and me.stack == 0 and (obs.phase == "WAITING" or me.folded or not me.in_hand)
+
     def reset_connection(self) -> None:
         """Call after (re)connecting: nothing is in flight on the new socket."""
         self.pending = False
@@ -112,6 +121,12 @@ class BotSession:
                 self.stats.hands_completed.add(hand)
                 log.info("Hand %s over: winners=%s pot=%s", obs.hand_number, event.get("winners"), event.get("pot"))
 
+        observe = getattr(self.policy, "observe", None)
+        if observe is not None:  # opponent profiling sees every state, not only our turns
+            try:
+                observe(obs, list(self.history.events))
+            except Exception as exc:
+                log.warning("observe failed: %s", exc)
         if self.pending or not obs.is_my_turn:
             return []
         key = self.turn_key(payload)
@@ -171,6 +186,9 @@ class BotClient:
         if self.stop_after_hands is not None and len(self.session.stats.hands_completed) >= self.stop_after_hands:
             log.info("Played %d hands; stopping", len(self.session.stats.hands_completed))
             return True
+        if self.session.eliminated and not self.stay_after_match:
+            log.info("Out of chips: eliminated from this match; stopping")
+            return True
         if self.session.match_complete and not self.stay_after_match:
             log.info("Match complete; stopping")
             return True
@@ -226,6 +244,18 @@ def main(argv: Optional[list[str]] = None) -> None:
                         help="rule-based bot to play with (default: tag; the DMC model will be added here)")
     parser.add_argument("--model", default=None,
                         help="trained DMC checkpoint (.pt); --policy then becomes its fallback")
+    parser.add_argument("--risk-cap", type=float, default=0.10,
+                        help="with --model: max share of the hand's starting chips to risk without strong equity")
+    parser.add_argument("--risk-equity", type=float, default=0.80,
+                        help="with --model: equity needed to go past --risk-cap")
+    parser.add_argument("--profiles", default="results/opponents.json",
+                        help="with --model: opponent profiles to load and keep updated ('' to disable)")
+    parser.add_argument("--no-adapt", action="store_true", help="with --model: ignore opponent profiles")
+    parser.add_argument("--call-margin", type=float, default=0.15,
+                        help="with --model: facing a big bet, call only if equity vs the bettor's range "
+                             "(agents/ranges.py) beats pot odds by this much")
+    parser.add_argument("--no-range", action="store_true",
+                        help="with --model: decide big calls with the fixed --risk-equity bar instead of ranges")
     parser.add_argument("-v", "--verbose", action="store_true", help="log raw messages")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
@@ -233,7 +263,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     policy = make_agent(args.policy)
     if args.model:
         from bot.policy import ModelPolicy
-        policy = ModelPolicy(args.model, fallback=policy)
+        policy = ModelPolicy(args.model, fallback=policy, risk_cap=args.risk_cap, risk_equity=args.risk_equity,
+                             profiles=args.profiles or None, adapt=not args.no_adapt,
+                             range_calls=not args.no_range, call_margin=args.call_margin)
         log.info("Loaded model %s (%s); fallback: %s", args.model, policy.meta, args.policy)
     client = BotClient(args.player_id, args.url, args.name, policy=policy,
                        stop_after_hands=args.hands,

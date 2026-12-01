@@ -55,7 +55,19 @@ The only goal is to win on that server. We train directly on No-Limit Hold'em �
   `HandHistory` built from successive states; `encode_state` will call `features/`.
 - `policy.py` — `Policy` interface: `act(obs, events) -> (kind, target)`, where `events` is the hand's betting
   log (`HandHistory.events` live, `HoldemHand.events` offline), so any policy plays both offline and live.
-  `CheckCallPolicy`, and `ModelPolicy(path, fallback)`: the trained network, with a rule bot taking over on any error.
+  `CheckCallPolicy`, and `ModelPolicy(path, fallback, ..., profiles, adapt)`: the trained network plus a layer driven
+  by live opponent profiles (`agents/profiles.py`): a **bust guard** (never risk > `risk_cap` = 10% of the hand's
+  starting chips unless equity clears a bar that depends on the opponent: `NEEDED_EQUITY` 0.5 vs shovers … 0.8 vs
+  stations/rocks, with the bettor's range from `BETTOR_RANGE`) and **no bluffs into calling stations**. The client
+  feeds it every state (`observe`), and it saves profiles every 10 hands. A rule bot takes over on any error.
+  **Range calls** (2026-12-01): facing a bet that would put more than `risk_cap` at stake, it calls only if its
+  equity against the bettor's range (`agents/ranges.py`: candidate hands weighted by how the bettor's copy bots,
+  blended by profile, would have played this hand) beats pot odds + `call_margin` (0.15); otherwise folds. This
+  replaced the fixed bar for those spots: practice-round copy 32% → 51% wins (400 matches, eval/sim_match.py),
+  mixed table 25% → 44%, stations unchanged at 90%. Margins 0.10 / 0.20 were slightly worse; letting it overrule
+  the network's folds did not help.
+  Client flags: `--model`, `--profiles results/opponents.json`, `--no-adapt`, `--risk-cap`, `--risk-equity`,
+  `--call-margin 0.15`, `--no-range`.
 - `action_map.py` — menu action → a **legal** server action (clamps raise sizes, handles all-ins).
 
 ### `features/` (done: the translation layer, see build step 3)
@@ -64,7 +76,11 @@ The only goal is to win on that server. We train directly on No-Limit Hold'em �
   position and player counts, money in big blinds / 50 (pot, to-call, stacks, bets, pot odds, SPR), one slot per
   opponent in seat order after us (padded to `MAX_PLAYERS` = 10), the last `HISTORY_LEN` = 16 events (most recent
   first; sizes as pot fractions), and per-street raise counts. `replay_contributions` rebuilds chips put in
-  per player from blinds + events. Carries `ENCODING_VERSION` (now 1). `bot/adapter.encode_state` just calls it.
+  per player from blinds + events. `bot/adapter.encode_state` just calls it.
+  **`ENCODING_VERSION` 2 (2026-12-01): opponent profiles.** Each opponent slot also gets that opponent's
+  `agents.profiles.profile_vector` (5 archetype probabilities, 6 stats, confidence; 12 numbers) →
+  `encode_state(obs, events, profiles)`, 560 numbers. Version 1 (452, no profiles) is still supported
+  (`version=1`, `SUPPORTED_VERSIONS`), so older checkpoints load and play; models carry their version.
 - `actions.py` — menu (fold, check/call, raise ½ pot, pot, 2× pot, all-in). `legal_menu(obs)` → `MenuChoice`s
   with exact street-total targets ("raise X pot" = `current_bet + X·(pot + to_call)`); sizes below the min raise
   are bumped up, sizes ≥ all-in are dropped, duplicates merged, fold omitted when checking is free.
@@ -76,34 +92,34 @@ The only goal is to win on that server. We train directly on No-Limit Hold'em �
 ### `agents/` (done)
 - `strength.py` — `chen_score(hole)` (preflop, -1..20) and `equity(hole, board, n_opp, samples, rng)`
   (Monte Carlo vs random hands, server-identical evaluator).
-- `rules.py` — every bot implements `Policy`. `RandomAgent` (random legal menu action), `CallingStation`,
-  and `RuleAgent(Style)`: Chen-score preflop chart + postflop equity vs pot odds, with a bluff rate and bet
-  size. `PRESETS`: `tag`, `lag`, `rock`, `maniac`. `make_agent(name, seed)` builds any of them.
-  Cost: equity bots make ~150-sample MC calls per postflop decision (6 bots: ~300 hands/s vs ~4,000 for the
-  engine alone) — lower `samples` or use fewer rule seats if they bottleneck training.
-
-### `engine/`
-- `holdem.py` — `HoldemHand(n_players, button, rng)`: one hand with server rules, built on **PokerKit**
-  (cash-game mode, so folding when a check is free is allowed, as on the server). Our seats 0..n-1 ↔
-  PokerKit indices via `seat_of`/`index_of`. We deal and burn from our own seeded deck in the server's
-  order. API: `current_seat`, `legal_actions()` (→ `bot.action_map.Legal`), `act("fold|check|call|bet|raise",
-  amount)` (amount = street total; illegal → `ValueError`, nothing changes), `events` (same shape as
-  `bot.adapter.HandHistory.events`), `observation(seat)` (→ `bot.adapter.Observation`), `results()` (chips
-  per seat = the DMC reward). `results()` settles pots **ourselves**, layer by layer like the server, because
-  PokerKit hands out odd chips differently. PokerKit's showdown automations are off (they were 76% of run time):
-  the hand is over when betting ends, and we deal any remaining board ourselves. `minimum_raise` is also
-  tracked by us, as the server does. Speed: ~4,000 hands/s at 6 players (`python -m engine.bench`).
-- `cards.py` — `FULL_DECK`, `shuffled_deck(rng)`, `to_pk(card)`. `evaluator.py` — 7-card hand score, identical
-  to the server's `evaluate_best_hand` (used by `results()` and the rule-based bot).
-- `bench.py` — `random_move` (random legal player) and `python -m engine.bench` (hands/s).
-- Verified by `tests/test_engine_vs_server.py`: random hands in our engine and the server's `app/engine.py`
-  side by side, compared after every action (state, events, observations via `parse_state`, legal moves,
-  accepted/rejected moves, final results). Longer run: `ENGINE_STRESS_HANDS=20000 pytest tests/test_engine_vs_server.py`.
-
+- `rules.py` — every bot implements `Policy`. `RandomAgent`, `CallingStation`, and `RuleAgent(Style)`: Chen-score
+  preflop chart + postflop equity vs pot odds, with a bluff rate and bet size. `PRESETS`: `tag`, `lag`, `rock`,
+  `maniac`, plus **copies of real class bots** from the 2026-11-30 practice round: `shover` ('G model A': plays ~75%,
+  overbets ~20× pot), `overbettor` ('G'), `aggressor` (gerald-lv3 / 'G Model R': raises ~30% preflop, bets ~1.2×
+  pot). `make_agent(name, seed, samples)` builds any of them.
+- `ranges.py` — `range_equity(obs, events, bettor, profile)`: our equity against the hands a bettor plays the way
+  they played this hand (copy bot per archetype via `STYLE_FOR`, actions replayed, `FLOOR` weight for "impossible"
+  actions). Used by `bot/policy.py` for big call/fold decisions; ~0.1 s each.
+- `profiles.py` — **opponent profiling**. `OpponentStats` (hands, VPIP, PFR, raises/calls, fold-to-bet, raise size
+  in pots, overbet shoves) per opponent id; `classify(stats)` → probability per archetype (`station`, `shover`,
+  `aggressor`, `passive`, `rock`; centroids measured from the practice round), blended with a prior until ~12 hands
+  are seen. `OpponentTracker.observe(obs, events)` counts each finished hand once (handles repeats and match
+  restarts) and saves/loads JSON. Build profiles from logs: `python -m agents.profiles results/live_*.log --me targe`
+  (→ `results/opponents.json`; the practice round classifies all 4 opponents correctly).
 ### `training/` (done: first version, see build step 4)
 - `model.py` — `QNetwork` MLP: concat(state 452, action 9) → expected return in big blinds (hidden 512-512-256).
   `best_choice(model, obs, events)` scores the legal menu and takes the argmax. `save_checkpoint` /
   `load_checkpoint` store `ENCODING_VERSION` + input sizes and refuse a mismatch. `QPolicy` = a model as a `Policy`.
+- Opponent profiles in self-play: the actor measures what each kind of player (rule bot name, learner, old)
+  does from every hand (`Actor.type_stats`), and each table shows the network a partial view of it — 20% unknown,
+  else as if it had watched that opponent for 5–200 hands (`agents.profiles.scaled`). `training.model.upgrade_to_v2`
+  turns a v1 network into an identical v2 one (profile inputs start at zero weight) for warm starts.
+- Reward experiments (2026-12-01, `eval/sim_match.py`, practice replica, with the profile layer): `chips` vs the
+  practice-bot copies (exp A) 35.0% wins / 46% busts vs 28.7% / 58.5% for the old model (600 matches, significant);
+  `bust` (chips − 50 BB on busting) 27% / 38%; `log` 22% / 20% — less busting, but too timid to win. Use `chips`.
+- Reward (`PoolConfig.reward`, `--reward`; default `"chips"`, see above): 10·ln((end + 100) / (start + 100)) of the seat's
+  stack — busting is a disaster and halving costs more than doubling gains, as in a match with eliminations
+  (`"chips"` = old chips-in-BB reward). The rule-bot pool is weighted toward the practice-round copies.
 - `dmc.py` — `Actor.collect(models, n_hands, epsilon)` plays many tables at once (default 128) and scores all
   pending network decisions in one batch per model (a forward pass costs about the same for 5 rows as for 100).
   Seats are drawn per hand from `PoolConfig`: 40% current network (learner seats, recorded, epsilon-greedy),
@@ -123,7 +139,10 @@ The only goal is to win on that server. We train directly on No-Limit Hold'em �
   `best.pt` is replaced only when the CI's lower bound beats the best so far. Log: `results/logs/train_<run>.csv`.
   Run: `python -m training.train --max-minutes 60 [--resume results/checkpoints/latest.pt]` (`--help` for all knobs).
 
-### `eval/`
+### `eval/` (see also `eval/sim_match.py`)
+- `sim_match.py` — **the metric that matches the tournament**: whole 100-hand matches with carried-over chips and
+  eliminations; reports win %, bust %, average place. Use it to choose what plays live (per-hand mbb/hand ignores
+  bust risk and misled us once). Example tables: practice replica = shover, overbettor, aggressor, aggressor.
 - `match.py` — `play_hand(policies, button, rng)` (decisions go through `to_server_action`, as live) and
   `play_match({name: policy}, hands, seed)` → mbb/hand ± 95% CI, seats reshuffled every hand.
   Paired evaluation: `play_deal(policy, deal)` plays one fixed deal once per seat against identically seeded
@@ -142,11 +161,18 @@ The only goal is to win on that server. We train directly on No-Limit Hold'em �
 | 5 | `eval/` | Trained bot beats the rule-based and always-call bots offline (harness ✅, rule bots beat random/station) |
 | 6 | Load the model in `bot/policy.py` (rule-based stays as fallback) | Beats the demo bots on the local server (loading ✅ `--model`) |
 
-**Rule change TODO (found 2026-11-28):** the trained model (15M hands, all 50 BB stacks) has never seen
-other stack sizes, and on the live server it shoved its stack in hand 4 and was eliminated. Needed: per-seat
-starting stacks in `HoldemHand` (+ an engine-vs-server test with carried-over stacks), training tables with
-varied/uneven stacks (and fewer than 6 players as people bust), possibly a survival-aware reward, and the client
-should stop waiting for hands once we're eliminated.
+**Rule change (found 2026-11-28; first pass done 2026-11-30):**
+- ✅ `HoldemHand(..., stack=(s0, s1, ...))`: per-seat starting stacks. Verified against the server on 600 random
+  uneven-stack hands (`test_uneven_carried_over_stacks_match_the_server`). The engine also skips "dead" turns (one
+  player with chips left vs all-ins), going straight to showdown like the server.
+- Known gaps, both rare and only with uneven stacks; live play is unaffected (it uses the server's state):
+  (1) a stack smaller than its blind: the server still sets `current_bet` to the full blind, we don't → training
+  stacks are kept ≥ 41; (2) after a short all-in PokerKit forbids a re-raise by players who already acted, the
+  server allows it → the engine forbids it too and `act_or_call` turns such raises into calls in self-play/eval.
+- ✅ Training draws match-like stacks (`PoolConfig`: 30% all 1000, else 1000·lognormal(0, 0.6) in [41, 6000]) and
+  35% of hands 2–5 handed. `eval.match.play_deal(..., uneven=True)` evaluates on uneven stacks (`deal_stacks`).
+- ✅ The client stops once we are eliminated (0 chips between hands).
+- TODO: survival-aware reward (busting is permanent; reward is still chips won in BB), fix gap (1), longer training.
 
 Steps 1 and 2–3 can be built in parallel. Start small (3 players, small MLP, short runs) and scale up.
 

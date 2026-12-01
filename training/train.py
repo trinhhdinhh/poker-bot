@@ -62,6 +62,8 @@ def main(argv=None) -> None:
     parser.add_argument("--p-rule", type=float, default=0.4)
     parser.add_argument("--p-old", type=float, default=0.2)
     parser.add_argument("--rule-samples", type=int, default=50)
+    parser.add_argument("--reward", choices=("chips", "bust", "log"), default="chips")
+    parser.add_argument("--bust-penalty", type=float, default=50.0, help="big blinds, for --reward bust")
     parser.add_argument("--snapshot-every", type=int, default=25)
     parser.add_argument("--max-old", type=int, default=5)
     parser.add_argument("--eval-every", type=int, default=25)
@@ -72,6 +74,8 @@ def main(argv=None) -> None:
     parser.add_argument("--run", default=time.strftime("%Y%m%d-%H%M%S"), help="name for the log file")
     parser.add_argument("--resume", default=None, help="checkpoint to continue from")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--fresh-best", action="store_true",
+                        help="with --resume: start the best.pt comparison over (e.g. after a rules/training change)")
     args = parser.parse_args(argv)
 
     started = time.perf_counter()
@@ -83,12 +87,15 @@ def main(argv=None) -> None:
     if args.resume:
         model, meta = load_checkpoint(args.resume, args.device)
         start_iter, best_lower = meta.get("iteration", 0), meta.get("best_lower", -math.inf)
+        if args.fresh_best:
+            best_lower = -math.inf
         print(f"Resumed from {args.resume} at iteration {start_iter}")
     else:
         model = QNetwork(args.hidden).to(args.device)
     model.eval()
 
-    config = PoolConfig(p_self=args.p_self, p_rule=args.p_rule, p_old=args.p_old, rule_samples=args.rule_samples)
+    config = PoolConfig(p_self=args.p_self, p_rule=args.p_rule, p_old=args.p_old, rule_samples=args.rule_samples,
+                        reward=args.reward, bust_penalty_bb=args.bust_penalty)
     pool = WorkerPool(args.workers, config, model.hidden, args.max_old, n_tables=args.tables, seed=args.seed)
     pool.set_current(model.state_dict())
     learner = Learner(model, lr=args.lr, batch_size=args.batch_size, device=args.device)

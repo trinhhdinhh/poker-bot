@@ -92,3 +92,15 @@ def test_tracks_payouts_timeouts_and_match_complete():
     run(s, msg(paid), msg(paid))
     assert s.stats.hands_completed == {(1, 1)}
     assert s.match_complete
+
+
+def test_knows_when_we_are_eliminated():
+    s = BotSession("a")
+    run(s, msg(make_state(phase="WAITING", current_turn=None, players=[player("a", stack=0, bet=0, cards=[]),
+                                                                       player("b", stack=2000, bet=0, cards=[])])))
+    assert s.eliminated
+    run(s, msg(make_state(phase="WAITING", current_turn=None, players=[player("a", stack=5, bet=0, cards=[]),
+                                                                       player("b", stack=1995, bet=0, cards=[])])))
+    assert not s.eliminated
+    run(s, msg(make_state(players=[player("a", stack=0, bet=1000, all_in=True), player("b", hidden=True)])))
+    assert not s.eliminated  # all-in mid-hand is not out yet

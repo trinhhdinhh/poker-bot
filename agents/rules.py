@@ -46,9 +46,18 @@ class Style:
     bluff: float          # postflop: chance to bet when checked to with a weak hand
     bet_size: float       # postflop bet / raise size, as a fraction of the pot
     samples: int = 150    # Monte Carlo samples per postflop decision
+    preflop_raise_pot: float = 0.0  # >0: preflop raises are this many pots instead of 3x (copies of real bots)
 
 
 PRESETS: dict[str, Style] = {
+    # Copies of real class bots from the 2026-11-30 practice round, tuned so agents/profiles.py measures them
+    # like their originals (see tests/test_profiles.py and practice_round_notes):
+    "shover":    Style(open_chen=1, raise_chen=9, call_chen=2, reraise_chen=12, value_equity=0.45,
+                       call_margin=-0.10, bluff=0.30, bet_size=25.0, preflop_raise_pot=25.0),   # 'G model A'
+    "overbettor": Style(open_chen=1, raise_chen=9, call_chen=3, reraise_chen=13, value_equity=0.45,
+                        call_margin=-0.08, bluff=0.40, bet_size=4.0, preflop_raise_pot=4.0),     # 'G'
+    "aggressor": Style(open_chen=4, raise_chen=5, call_chen=6, reraise_chen=9, value_equity=0.50,
+                       call_margin=-0.04, bluff=0.40, bet_size=1.2, preflop_raise_pot=1.2),       # gerald, 'G Model R'
     "tag":    Style(open_chen=7, raise_chen=9,  call_chen=9,  reraise_chen=11, value_equity=0.62,
                     call_margin=0.05, bluff=0.10, bet_size=0.75),
     "lag":    Style(open_chen=5, raise_chen=6,  call_chen=7,  reraise_chen=9,  value_equity=0.55,
@@ -84,13 +93,18 @@ class RuleAgent:
         raised = obs.current_bet > bb
         if raised:
             if chen >= s.reraise_chen:
-                return RAISE, 3 * obs.current_bet
+                return RAISE, self._preflop_target(obs, 3 * obs.current_bet)
             # Calling a raise costs more the bigger it is: demand a bit more per 5 BB we must put in.
             return self._passive(obs, chen >= s.call_chen + obs.to_call / bb / 5)
         if chen >= s.raise_chen:
             limpers = sum(1 for p in obs.dealt_in if p.bet == obs.current_bet and p.id != obs.player_id)
-            return RAISE, 3 * bb + bb * max(limpers - 1, 0)
+            return RAISE, self._preflop_target(obs, 3 * bb + bb * max(limpers - 1, 0))
         return self._passive(obs, chen >= s.open_chen)
+
+    def _preflop_target(self, obs: Observation, default: int) -> int:
+        if self.style.preflop_raise_pot <= 0:
+            return default
+        return obs.current_bet + int(self.style.preflop_raise_pot * (obs.pot + obs.to_call))
 
     def _postflop(self, obs: Observation) -> Decision:
         s = self.style

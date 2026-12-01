@@ -52,7 +52,7 @@ class HoldemHand:
     """
 
     def __init__(self, n_players: int, button: int = 0, rng: Optional[random.Random] = None,
-                 player_ids: Optional[tuple[str, ...]] = None, stack: int = STARTING_STACK,
+                 player_ids: Optional[tuple[str, ...]] = None, stack: int | tuple[int, ...] = STARTING_STACK,
                  small_blind: int = SMALL_BLIND, big_blind: int = BIG_BLIND, hand_number: int = 1):
         if not 2 <= n_players <= MAX_PLAYERS:
             raise ValueError(f"n_players must be 2..{MAX_PLAYERS}")
@@ -64,6 +64,10 @@ class HoldemHand:
         if len(self.player_ids) != n_players or len(set(self.player_ids)) != n_players:
             raise ValueError("need one unique player id per seat")
         self.small_blind, self.big_blind = small_blind, big_blind
+        # Chips carry over between hands on the server, so seats can start with different stacks (seat order).
+        self.starting_stacks = (stack,) * n_players if isinstance(stack, int) else tuple(stack)
+        if len(self.starting_stacks) != n_players or min(self.starting_stacks) <= 0:
+            raise ValueError("need one positive starting stack per seat (busted players are not dealt in)")
         self.hand_number = hand_number  # only shown in observations (the server counts hands per match)
 
         # Who posts the blinds. Heads-up is special: the button posts the small blind (server rule,
@@ -87,7 +91,7 @@ class HoldemHand:
             0,                         # antes
             (small_blind, big_blind),  # blinds
             big_blind,                 # minimum bet = 1 big blind
-            (stack,) * n_players,      # everyone starts with the same stack
+            tuple(self.starting_stacks[self.seat_of(i)] for i in range(n_players)),  # PokerKit index order
             n_players,
             # Cash-game mode lets a player fold even when checking is free. The server allows that
             # too; PokerKit's default tournament mode refuses it.
@@ -136,6 +140,20 @@ class HoldemHand:
             while len(self.board) < 5:
                 self.deck.pop()  # burn
                 self._deal_street()
+
+    def _skip_dead_turns(self) -> None:
+        """Uneven stacks only: when the player to act has nothing to call and nobody else still in the hand
+        has chips, no more betting is possible. The server goes straight to showdown; PokerKit would keep
+        asking this player to check every street. Check for them (no event, like the server) and run it out."""
+        while self.state.actor_index is not None:
+            seat = self.seat_of(self.state.actor_index)
+            others_can_act = any(not self.folded[s] and self.stacks[s] > 0 for s in range(self.n) if s != seat)
+            if others_can_act or self.bets[seat] < self.current_bet:
+                return
+            if self.runout_from is None:
+                self.runout_from = len(self.board)
+            self.state.check_or_call()
+            self._deal_board_if_needed()
 
     def _deal_street(self) -> list[Card]:
         """Take the next street's cards from our deck: 3 for the flop, else 1."""
@@ -200,7 +218,9 @@ class HoldemHand:
         return Legal(
             can_check=bet == self.current_bet,
             can_call=bet < self.current_bet,
-            can_raise=others_can_act and max_target > self.current_bet,
+            # KNOWN GAP (uneven stacks only): after a short all-in, PokerKit forbids a re-raise by players who
+            # already acted; the server allows it. We follow PokerKit here (rare; live play uses server rules).
+            can_raise=others_can_act and max_target > self.current_bet and self.state.can_complete_bet_or_raise_to(),
             # A full raise adds at least `minimum_raise`; only an all-in may be smaller.
             min_target=min(self.current_bet + self.minimum_raise, max_target),
             max_target=max_target,
@@ -255,9 +275,17 @@ class HoldemHand:
         event["street"] = street
         self.events.append(event)
         self._deal_board_if_needed()
+        self._skip_dead_turns()
         if self.phase != street:  # a new betting round starts: min raise back to one big blind
             self.minimum_raise = self.big_blind
         return event
+
+    def act_or_call(self, action: str, amount: int = 0) -> dict:
+        """`act`, except that a raise the engine can't make (the short-all-in gap above, server rules allow it)
+        becomes a call/check. Used by self-play and offline matches, whose bots follow server rules."""
+        if action in (BET, RAISE) and not self.legal_actions().can_raise:
+            return self.act(CHECK if self.legal_actions().can_check else CALL)
+        return self.act(action, amount)
 
     # ---- what a player sees ---------------------------------------------------------------------
     def observation(self, seat: int) -> Observation:

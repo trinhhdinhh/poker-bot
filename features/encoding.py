@@ -13,8 +13,10 @@ fixed-size float32 vector. Layout, in order (sizes in brackets):
   still in the hand, still able to act, players left to act after us this round (approx.), are we SB / BB
 - money [9]: pot, to_call, our stack, our street bet, current bet, min raise (big blinds / 50), pot odds,
   stack-to-pot ratio (clipped), what we've put in this hand
-- opponents [(MAX_PLAYERS-1) x 8]: one slot per opponent in seat order after us (the next player to act first):
-  present, folded, all-in, stack, street bet, put in this hand, raises this hand, last aggressor this street
+- opponents [(MAX_PLAYERS-1) x (8 + 12)]: one slot per opponent in seat order after us (the next player to act
+  first): present, folded, all-in, stack, street bet, put in this hand, raises this hand, last aggressor this street,
+  then (version 2) that opponent's profile: agents.profiles.profile_vector (archetype probabilities, 6 stats,
+  confidence). Version 1 = the same layout without the profile part.
 - history [HISTORY_LEN x 14]: the last HISTORY_LEN events, most recent first: present, street one-hot,
   actor is us, actor's seat offset from us, type one-hot (fold/check/call/raise), chips paid in BB/50,
   chips paid as a fraction of the pot before the action, raise-to target as a fraction of that pot
@@ -24,15 +26,17 @@ Any change to this file changes the input layout and invalidates trained models 
 """
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Mapping, Optional, Sequence
 
 import numpy as np
 
 from bot.adapter import STREETS, SUITS, Card, Observation
 from engine.evaluator import evaluate
+from agents.profiles import NEUTRAL_PROFILE, PROFILE_SIZE
 from features.actions import STACK_SCALE_BB
 
-ENCODING_VERSION = 1
+ENCODING_VERSION = 2
+SUPPORTED_VERSIONS = (1, 2)  # 1 = without opponent profiles (models trained before 2026-12-01 still load)
 
 MAX_PLAYERS = 10      # table size the layout supports (server allows 20; extra opponents are dropped)
 HISTORY_LEN = 16      # betting events kept, most recent first
@@ -40,8 +44,14 @@ EVENT_TYPES = ("fold", "check", "call", "raise")
 
 _CARDS, _CARD_SUMMARY, _STREET = 104, 17, 4
 _TABLE, _MONEY, _OPP, _EVENT, _SUMMARY = MAX_PLAYERS + 6, 9, 8, 14, 6
-STATE_SIZE = (_CARDS + _CARD_SUMMARY + _STREET + _TABLE + _MONEY
-              + (MAX_PLAYERS - 1) * _OPP + HISTORY_LEN * _EVENT + _SUMMARY)
+
+
+def state_size(version: int = 2) -> int:
+    opp = _OPP + (PROFILE_SIZE if version >= 2 else 0)
+    return _CARDS + _CARD_SUMMARY + _STREET + _TABLE + _MONEY + (MAX_PLAYERS - 1) * opp + HISTORY_LEN * _EVENT + _SUMMARY
+
+
+STATE_SIZE = state_size(ENCODING_VERSION)
 
 _SUIT_INDEX = {s: i for i, s in enumerate(SUITS)}
 
@@ -97,8 +107,12 @@ def _card_summary(hole: Sequence[Card], board: Sequence[Card]) -> list[float]:
     return v
 
 
-def encode_state(obs: Observation, events: Sequence[dict]) -> np.ndarray:
-    v = np.zeros(STATE_SIZE, dtype=np.float32)
+def encode_state(obs: Observation, events: Sequence[dict], profiles: Optional[Mapping[str, Sequence[float]]] = None,
+                 version: int = ENCODING_VERSION) -> np.ndarray:
+    """`profiles`: opponent id -> agents.profiles.profile_vector (version 2 only; unknown ids get the prior)."""
+    size = state_size(version)
+    opp_size = _OPP + (PROFILE_SIZE if version >= 2 else 0)
+    v = np.zeros(size, dtype=np.float32)
     bb = max(obs.big_blind, 1)
     i = 0
 
@@ -167,11 +181,13 @@ def encode_state(obs: Observation, events: Sequence[dict]) -> np.ndarray:
     if me is not None:
         for k in range(1, min(n, MAX_PLAYERS)):
             p = dealt[(me + k) % n]
-            s = i + (k - 1) * _OPP
+            s = i + (k - 1) * opp_size
             v[s:s + _OPP] = (1.0, float(p.folded), float(p.all_in), _money(p.stack, bb), _money(p.bet, bb),
                              _money(put_in.get(p.id, 0), bb), min(raises_by.get(p.id, 0), 4) / 4,
                              float(street_aggressor == p.id))
-    i += (MAX_PLAYERS - 1) * _OPP
+            if version >= 2:
+                v[s + _OPP:s + opp_size] = (profiles or {}).get(p.id, NEUTRAL_PROFILE)
+    i += (MAX_PLAYERS - 1) * opp_size
 
     # ---- betting history, most recent first ----
     for slot, idx in enumerate(range(len(events) - 1, max(len(events) - 1 - HISTORY_LEN, -1), -1)):
@@ -202,5 +218,5 @@ def encode_state(obs: Observation, events: Sequence[dict]) -> np.ndarray:
     v[i + 5] = float(street_aggressor == obs.player_id)
     i += _SUMMARY
 
-    assert i == STATE_SIZE
+    assert i == size
     return v

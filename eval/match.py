@@ -21,16 +21,21 @@ from engine.holdem import HoldemHand
 
 
 def play_hand(players: Sequence[Policy], button: int, rng: random.Random, hand_number: int = 1,
-              allin_ev: bool = False) -> list[float]:
+              allin_ev: bool = False, stacks=None, player_ids=None) -> list[float]:
     """One hand, players[seat] acting for each seat. Returns chips won/lost per seat.
     allin_ev=True scores a hand that ended with cards still to come by expected pot share (see `allin_adjusted`)."""
-    hand = HoldemHand(len(players), button, rng, hand_number=hand_number)
+    hand = HoldemHand(len(players), button, rng, hand_number=hand_number, player_ids=player_ids,
+                      **({"stack": stacks} if stacks else {}))
     while not hand.is_over:
         seat = hand.current_seat
         obs = hand.observation(seat)
         kind, target = players[seat].act(obs, list(hand.events))
         move = to_server_action(obs, kind, target)
-        hand.act(move["action"], move.get("amount", 0))
+        hand.act_or_call(move["action"], move.get("amount", 0))
+    for seat, p in enumerate(players):  # let profiling policies see how the hand ended
+        observe = getattr(p, "observe", None)
+        if observe is not None:
+            observe(hand.observation(seat), list(hand.events))
     return allin_adjusted(hand) if allin_ev else hand.results()
 
 
@@ -135,10 +140,18 @@ if __name__ == "__main__":
 # deal (a fixed deck) is played once per seat with the candidate in that seat, and the same with a baseline bot
 # (e.g. tag), against identically seeded opponents. Per deal, candidate minus baseline cancels most of the luck.
 
-EVAL_OPPONENTS = ("station", "station", "tag", "lag", "rock")  # + our bot = the class's 6-handed table
+# + our bot = a 6-handed table like the 2026-11-30 practice round (copies of the real class bots + a starter bot)
+EVAL_OPPONENTS = ("shover", "overbettor", "aggressor", "aggressor", "station")
 
 
-def play_deal(policy: Policy, deal: int, opponents: Sequence[str] = EVAL_OPPONENTS, samples: int = 100) -> list[float]:
+def deal_stacks(deal: int, n: int) -> tuple[int, ...]:
+    """Uneven mid-match stacks for a deal (fixed per deal), drawn like training's PoolConfig."""
+    r = random.Random(deal * 7 + 1)
+    return tuple(min(6000, max(41, int(1000 * r.lognormvariate(0, 0.6)))) for _ in range(n))
+
+
+def play_deal(policy: Policy, deal: int, opponents: Sequence[str] = EVAL_OPPONENTS, samples: int = 100,
+              uneven: bool = False) -> list[float]:
     """Play deal `deal` (fixed deck and button) once with `policy` in each seat; returns its result per seat in BB.
     Opponents are rebuilt with seeds that depend only on (deal, seat, opponent), so every bot meets the same ones."""
     from agents.rules import make_agent
@@ -153,7 +166,10 @@ def play_deal(policy: Policy, deal: int, opponents: Sequence[str] = EVAL_OPPONEN
             else:
                 j, name = next(others)
                 players.append(make_agent(name, seed=(deal * 101 + seat) * 11 + j, samples=samples))
-        results = play_hand(players, deal % n, random.Random(deal), hand_number=deal, allin_ev=True)
+        ids = tuple("me" if s == seat else f"{opponents[j]}{j}" for s, j in
+                    zip(range(n), [None if s == seat else (s if s < seat else s - 1) for s in range(n)]))
+        results = play_hand(players, deal % n, random.Random(deal), hand_number=deal, allin_ev=True,
+                            stacks=deal_stacks(deal, n) if uneven else None, player_ids=ids)
         out.append(results[seat] / 20)  # big blind = 20
     return out
 

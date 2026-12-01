@@ -17,6 +17,7 @@ and scores all their pending decisions in one batch per model.
 """
 from __future__ import annotations
 
+import math
 import random
 import time
 from dataclasses import dataclass, field
@@ -30,6 +31,7 @@ from agents.rules import make_agent
 from bot.action_map import to_server_action
 from engine.holdem import BIG_BLIND, HoldemHand
 from features.actions import MenuChoice, encode_action, legal_menu
+from agents.profiles import OpponentStats, hand_stats, profile_vector, scaled
 from features.encoding import encode_state
 from training.model import INPUT_SIZE, QNetwork, build_inputs
 
@@ -41,10 +43,27 @@ class PoolConfig:
     p_self: float = 0.4        # seat is the current network (learns)
     p_rule: float = 0.4        # seat is a rule bot
     p_old: float = 0.2         # seat is an older checkpoint (falls back to p_self while none exist)
-    rule_weights: dict = field(default_factory=lambda: {"station": 3, "tag": 1, "lag": 1, "rock": 1,
-                                                        "maniac": 1, "random": 1})
+    # Weighted toward copies of the real class bots seen in the 2026-11-30 practice round (agents/rules.py).
+    rule_weights: dict = field(default_factory=lambda: {"aggressor": 3, "shover": 2, "overbettor": 1.5,
+                                                        "station": 1, "tag": 1, "lag": 0.5, "rock": 0.5,
+                                                        "maniac": 0.5, "random": 0.5})
     table_size: int = 6        # class tournament: 6 players per table
-    small_table_frac: float = 0.2  # share of hands played 3..table_size-1 handed
+    small_table_frac: float = 0.35  # share of hands played 2..table_size-1 handed (players bust out)
+    # Chips carry over between hands on the server (rule change 2026-11-21), so stacks vary during a match.
+    equal_stack_frac: float = 0.3  # share of hands where everyone has the starting 1000 (start of a match)
+    stack_sigma: float = 0.6       # otherwise each stack = 1000 * lognormal(0, sigma) ...
+    min_stack: int = 41            # ... clipped to [min_stack, max_stack]. >2 BB: see engine's short-blind gap
+    max_stack: int = 6000
+    # Reward. "chips": chips won in big blinds (what a single hand pays). "bust": chips, minus bust_penalty_bb
+    # when the seat busts (elimination is permanent). "log": log_scale * ln((end + floor) /
+    # (start + floor)) of our stack -- losing half costs more than winning half gains and busting is a disaster,
+    # which is what a match with eliminations rewards (Kelly-style). floor keeps a bust finite.
+    reward: str = "chips"
+    log_floor: int = 100
+    log_scale: float = 10.0
+    bust_penalty_bb: float = 50.0
+    unknown_frac: float = 0.2  # share of opponents the network knows nothing about (profile = prior)
+    max_seen: int = 200        # otherwise it has "watched" them for 5..max_seen hands  # reward "bust": chips won in BB, minus this when the seat ends the hand at 0 chips
     rule_samples: int = 50     # Monte Carlo samples for rule bots' equity (speed vs. accuracy)
 
 
@@ -61,6 +80,8 @@ class _Table:
     hand: HoldemHand
     seats: list[Seat]
     records: dict = field(default_factory=dict)  # seat -> list of input rows (the chosen (state, action))
+    ids: tuple = ()                               # player id per seat
+    profiles: dict = field(default_factory=dict)  # player id -> profile_vector, as the other seats know it
 
 
 @dataclass
@@ -79,6 +100,7 @@ class CollectStats:
     learner_bb: float = 0.0    # summed results of learner seats, in big blinds
     seconds: float = 0.0
     by_opponent: dict = field(default_factory=dict)  # rule bot name -> [hands present, learner bb in those hands]
+    min_return: float = 0.0
 
     def merge(self, other: "CollectStats") -> None:
         self.hands += other.hands
@@ -108,6 +130,9 @@ class Actor:
         self.rule_agents = {n: make_agent(n, seed=seed * 1000 + i, samples=self.config.rule_samples)
                             for i, n in enumerate(names)}
         self._rule_names, self._rule_w = names, [self.config.rule_weights[n] for n in names]
+        # What each kind of player (rule bot name, "learner", "old") really does, measured from every hand played.
+        # Each table shows the network a partial view of it (as if it had watched each opponent for 0-200 hands).
+        self.type_stats: dict[str, OpponentStats] = {}
 
     # ---- table setup --------------------------------------------------------------------------------
     def _draw_seat(self, n_old: int) -> Seat:
@@ -122,13 +147,23 @@ class Actor:
     def _new_table(self, n_old: int) -> _Table:
         c = self.config
         n = c.table_size
-        if c.table_size > 3 and self.rng.random() < c.small_table_frac:
-            n = self.rng.randint(3, c.table_size - 1)
+        if c.table_size > 2 and self.rng.random() < c.small_table_frac:
+            n = self.rng.randint(2, c.table_size - 1)
         seats = [self._draw_seat(n_old) for _ in range(n)]
         if not any(s.kind == LEARNER for s in seats):
             seats[self.rng.randrange(n)] = Seat(LEARNER, name="learner")
-        hand = HoldemHand(n, self.rng.randrange(n), self.rng)
-        return _Table(hand, seats)
+        if self.rng.random() < c.equal_stack_frac:
+            stacks = (1000,) * n
+        else:
+            stacks = tuple(min(c.max_stack, max(c.min_stack, int(1000 * self.rng.lognormvariate(0, c.stack_sigma))))
+                           for _ in range(n))
+        ids = tuple(f"s{i}" for i in range(n))
+        hand = HoldemHand(n, self.rng.randrange(n), self.rng, stack=stacks, player_ids=ids)
+        profiles = {}
+        for pid, spec in zip(ids, seats):
+            seen = 0 if self.rng.random() < self.config.unknown_frac else self.rng.randint(5, self.config.max_seen)
+            profiles[pid] = profile_vector(scaled(self.type_stats.get(spec.name, OpponentStats()), seen))
+        return _Table(hand, seats, ids=ids, profiles=profiles)
 
     # ---- playing ------------------------------------------------------------------------------------
     def _advance(self, t: _Table) -> Optional[_Pending]:
@@ -141,19 +176,25 @@ class Actor:
             if spec.kind == RULE:
                 kind, target = spec.agent.act(obs, hand.events)
                 move = to_server_action(obs, kind, target)
-                hand.act(move["action"], move.get("amount", 0))
+                hand.act_or_call(move["action"], move.get("amount", 0))
                 continue
             menu = legal_menu(obs)
             if len(menu) == 1:  # nothing to decide (e.g. only a check is possible): not worth a sample
                 _apply(hand, menu[0])
                 continue
-            state = encode_state(obs, hand.events)
+            state = encode_state(obs, hand.events, t.profiles)
             rows = build_inputs(state, np.stack([encode_action(c, obs) for c in menu]))
             return _Pending(t, seat, menu, rows)
         return None
 
     def _finish(self, t: _Table, xs: list, ys: list, stats: CollectStats) -> None:
         results = t.hand.results()
+        for pid, inc in hand_stats(t.hand.observation(0), t.hand.events).items():
+            name = t.seats[t.ids.index(pid)].name
+            total = self.type_stats.setdefault(name, OpponentStats())
+            total.add(inc)
+            if total.hands > 4000:  # keep it recent (the learner's own style drifts)
+                self.type_stats[name] = scaled(total, 3000)
         stats.hands += 1
         rule_names = {s.name for s in t.seats if s.kind == RULE}
         for seat, spec in enumerate(t.seats):
@@ -161,6 +202,13 @@ class Actor:
                 continue
             ret = results[seat] / BIG_BLIND
             stats.learner_seats += 1
+            target = ret
+            if self.config.reward == "bust" and t.hand.starting_stacks[seat] + results[seat] == 0:
+                target = ret - self.config.bust_penalty_bb
+            elif self.config.reward == "log":
+                start, f = t.hand.starting_stacks[seat], self.config.log_floor
+                target = self.config.log_scale * math.log((start + results[seat] + f) / (start + f))
+            stats.min_return = min(stats.min_return, ret)
             stats.learner_bb += ret
             for name in rule_names:
                 entry = stats.by_opponent.setdefault(name, [0, 0.0])
@@ -169,7 +217,7 @@ class Actor:
             rows = t.records.get(seat)
             if rows:
                 xs.append(np.stack(rows))
-                ys.append(np.full(len(rows), ret, dtype=np.float32))
+                ys.append(np.full(len(rows), target, dtype=np.float32))
 
     @torch.inference_mode()
     def collect(self, models: list[QNetwork], n_hands: int, epsilon: float) -> tuple[np.ndarray, np.ndarray, CollectStats]:
@@ -228,7 +276,7 @@ class Actor:
 
 def _apply(hand: HoldemHand, choice: MenuChoice) -> None:
     """Play a menu choice in the engine (menu targets are always legal, see tests/test_features.py)."""
-    hand.act(choice.kind, choice.target or 0)
+    hand.act_or_call(choice.kind, choice.target or 0)
 
 
 class ReplayBuffer:

@@ -153,3 +153,27 @@ def test_same_moves_are_accepted_and_rejected(server):
                 assert [p.stack for p in theirs.players.values()] == ours.stacks
         assert server_results(theirs) == ours.results()
     assert accepted > 1000 and rejected > 1000  # both paths were really exercised
+
+
+def test_uneven_carried_over_stacks_match_the_server(server):
+    """Chips carry over between hands on the server, so seats start hands with different stacks -- including
+    stacks are >= 41 (over 2 big blinds). KNOWN GAP: when a stack can't cover its blind, the server still sets
+    current_bet to the full big blind and our engine doesn't -- training avoids such stacks for now."""
+    rng = random.Random(2026)
+    for seed in range(600):
+        n = rng.randint(2, 6)
+        stacks = tuple(rng.choice([rng.randint(41, 200), rng.randint(41, 1000), rng.randint(1000, 5000)]) for _ in range(n))
+        button = rng.randrange(n)
+        ours = HoldemHand(n, button, random.Random(seed), stack=stacks)
+        theirs = server_hand(server, n, button, seed, stacks)
+        assert [p.stack for p in theirs.players.values()] == ours.stacks, f"blinds, seed {seed}"
+        while not ours.is_over:
+            assert theirs.current_turn == f"p{ours.current_seat}", f"seed {seed}"
+            assert (theirs.current_bet, theirs.minimum_raise, theirs.pot) == (ours.current_bet, ours.minimum_raise, ours.pot)
+            mine = ours.legal_actions()
+            server_legal = bot_legal_actions(parse_state(theirs.snapshot(f"p{ours.current_seat}"), f"p{ours.current_seat}"))
+            assert mine == server_legal or (not mine.can_raise and server_legal.can_raise)  # the short-all-in gap
+            action, amount = random_move(ours, rng)
+            ours.act(action, amount)
+            assert theirs.place_action(f"p{ours.events[-1]['player'][1:]}", action, amount)["ok"], f"seed {seed}"
+        assert server_results(theirs) == ours.results(), f"seed {seed}"

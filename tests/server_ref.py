@@ -24,11 +24,14 @@ def load_server_engine():
     return module
 
 
-def server_hand(server, n: int, button: int, seed: int):
-    """The server's engine set up like HoldemHand(n, button, Random(seed)): same seats, same deck."""
+def server_hand(server, n: int, button: int, seed: int, stacks=None):
+    """The server's engine set up like HoldemHand(n, button, Random(seed), stack=stacks): same seats, same deck,
+    and (optionally) the per-seat stacks a player carries into this hand."""
     engine = server.PokerEngine()
     for i in range(n):
         engine.add_player(f"p{i}", f"p{i}")
+        if stacks:
+            engine.players[f"p{i}"].stack = stacks[i]
     deck = [server.Card(c.rank, server.Suit(c.suit)) for c in shuffled_deck(random.Random(seed))]
     engine._build_deck = lambda: deck
     engine.dealer_index = button - 1  # start_hand moves the button one seat on

@@ -46,7 +46,7 @@ def test_actor_collects_labelled_samples():
     assert stats.hands == 60 and stats.learner_seats >= 60  # at least one learner per hand
     assert x.shape == (stats.decisions, INPUT_SIZE) and y.shape == (stats.decisions,)
     assert np.isfinite(x).all() and np.isfinite(y).all()
-    assert (y >= -50).all()  # nobody loses more than the 50 BB starting stack
+    assert (y >= -300).all()  # nobody loses more than their stack (at most 6000 chips = 300 BB)
 
 
 def test_actor_uses_old_models_and_tables_of_varied_size():
@@ -114,3 +114,14 @@ def test_allin_adjustment_keeps_chips_balanced():
     for h in range(40):
         bots = [QPolicy(small_net(), epsilon=1.0, seed=h * 3 + i) for i in range(4)]  # random play: many all-ins
         assert abs(sum(play_hand(bots, h % 4, rng, allin_ev=True))) < 1e-6
+
+
+def test_log_stack_reward_is_bounded_and_punishes_busting():
+    import math
+    actor = Actor(PoolConfig(rule_samples=10, reward="log"), n_tables=8, seed=3)
+    x, y, stats = actor.collect([small_net()], n_hands=60, epsilon=0.5)
+    floor = 10 * math.log(100 / (6000 + 100))  # busting from the biggest stack
+    assert len(y) and (y >= floor - 1e-4).all() and (y <= 10 * math.log(36100 / 1100)).all()
+    chips = Actor(PoolConfig(rule_samples=10, reward="chips"), n_tables=8, seed=3)
+    _, y2, _ = chips.collect([small_net()], n_hands=60, epsilon=0.5)
+    assert len(y2)  # the old chip reward still works
